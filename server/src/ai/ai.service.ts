@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import { Model } from 'mongoose';
+import { isValidObjectId, Model } from 'mongoose';
 import { ChatOpenAI, OpenAIEmbeddings } from '@langchain/openai';
 import { TavilySearch } from "@langchain/tavily";
 import { HumanMessage, SystemMessage, AIMessage, BaseMessage } from "@langchain/core/messages";
@@ -11,17 +11,30 @@ import { RecursiveCharacterTextSplitter } from "@langchain/textsplitters";
 const pdf = require('pdf-parse'); 
 
 import { TodoService } from '../todo/todo.service';
-import { TodoDocument } from 'src/todo/todo.schema';
+import { TodoDocument } from '../todo/todo.schema';
+import { getLocalYMD } from '../common/date';
 import { ChatLog } from './chatLog.schema';
 import { VectorDoc } from './vectorDoc.schema';
 import { ChatSession } from './chatSession.schema';
-import { Settings } from 'src/setting/setting.schema';
-import { SettingService } from 'src/setting/setting.service';
-import { Note } from 'src/note/note.schema';
+import { Settings } from '../setting/setting.schema';
+import { SettingService } from '../setting/setting.service';
+import { Note } from '../note/note.schema';
+
+const DEFAULT_MODEL = 'gpt-6-luna';
+
+// Chat Completions에서 이 모델은 reasoning effort가 'none'일 때만 도구 호출을 지원한다.
+function createChatModel(model: string): ChatOpenAI {
+  return new ChatOpenAI({
+    model,
+    reasoning: { effort: 'none' },
+    openAIApiKey: process.env.OPENAI_API_KEY,
+  });
+}
 
 @Injectable()
 export class AiService {
   private model: ChatOpenAI;
+  private fastModel: ChatOpenAI;
   private embeddings: OpenAIEmbeddings;
   private searchTool: TavilySearch;
   private vectorStore: MongoDBAtlasVectorSearch;
@@ -35,11 +48,9 @@ export class AiService {
     @InjectModel(Settings.name) private settingsModel: Model<Settings>,
     @InjectModel(Note.name) private noteModel: Model<Note>,
   ) {
-    this.model = new ChatOpenAI({
-      modelName: 'gpt-3.5-turbo',
-      temperature: 0.3,
-      openAIApiKey: process.env.OPENAI_API_KEY,
-    });
+    this.model = createChatModel(process.env.OPENAI_CHAT_MODEL || DEFAULT_MODEL);
+    // 의도 분류, 제목 생성처럼 짧은 작업용
+    this.fastModel = createChatModel(process.env.OPENAI_FAST_MODEL || DEFAULT_MODEL);
 
     this.embeddings = new OpenAIEmbeddings({
       modelName: "text-embedding-3-small",
@@ -63,24 +74,17 @@ export class AiService {
   }
 
   private getTodayStr(): string {
-    const date = new Date();
-    return date.toISOString().split('T')[0];
+    return getLocalYMD();
   }
 
   private async generateTitle(message: string): Promise<string> {
     try {
-      const summaryModel = new ChatOpenAI({
-        modelName: 'gpt-3.5-turbo',
-        temperature: 0.3,
-        openAIApiKey: process.env.OPENAI_API_KEY,
-      });
-
-      const response = await summaryModel.invoke([
+      const response = await this.fastModel.invoke([
         new SystemMessage("사용자의 메시지를 바탕으로 15자 이내의 짧고 간결한 대화 주제를 한글로 만들어줘. 따옴표 없이 텍스트만 출력해."),
         new HumanMessage(message)
       ]);
 
-      return response.content as string;
+      return response.text;
     } catch (e) {
       return "새로운 대화";
     }
@@ -88,12 +92,6 @@ export class AiService {
 
   private async classifyIntent(message: string): Promise<'NOTE' | 'FILE' | 'GENERAL'> {
     try {
-      const classifierModel = new ChatOpenAI({
-        modelName: 'gpt-4o-mini',
-        temperature: 0,
-        openAIApiKey: process.env.OPENAI_API_KEY,
-      });
-
       const systemPrompt = `
         너는 사용자의 질문 의도를 분류하는 라우터(Router)야.
         다음 기준에 따라 셋 중 하나만 딱 출력해 (따옴표 없이):
@@ -103,57 +101,52 @@ export class AiService {
         3. GENERAL: 단순 인사, 날씨, 일반적인 지식 질문, 할 일 추가 요청 등 검색이 필요 없는 경우.
       `;
 
-      const response = await classifierModel.invoke([
+      const response = await this.fastModel.invoke([
         new SystemMessage(systemPrompt),
         new HumanMessage(message),
       ]);
 
-      const intent = response.content.toString().trim().toUpperCase();
+      const intent = response.text.trim().toUpperCase();
       
       if (['NOTE', 'FILE'].includes(intent)) {
         return intent as 'NOTE' | 'FILE';
       }
       return 'GENERAL';
     } catch (e) {
+      console.error('Intent Classification Error:', e);
       return 'GENERAL';
     }
   }
 
   async searchNotes(query: string): Promise<string> {
-    try {
-      const queryEmbedding = await this.embeddings.embedQuery(query);
+    const queryEmbedding = await this.embeddings.embedQuery(query);
 
-      const results = await this.noteModel.aggregate([
-        {
-          $vectorSearch: {
-            index: "vector_index",
-            path: "embedding",
-            queryVector: queryEmbedding,
-            numCandidates: 100,
-            limit: 3
-          }
-        },
-        {
-          $project: {
-            title: 1,
-            content: 1,
-            tags: 1,
-            createdAt: 1,
-            score: { $meta: "vectorSearchScore" }
-          }
+    const results = await this.noteModel.aggregate([
+      {
+        $vectorSearch: {
+          index: "vector_index",
+          path: "embedding",
+          queryVector: queryEmbedding,
+          numCandidates: 100,
+          limit: 3
         }
-      ]);
+      },
+      {
+        $project: {
+          title: 1,
+          content: 1,
+          tags: 1,
+          createdAt: 1,
+          score: { $meta: "vectorSearchScore" }
+        }
+      }
+    ]);
 
-      if (results.length === 0) return "";
+    if (results.length === 0) return "";
 
-      return results.map(note => 
-        `[기억/메모: ${note.title || '제목 없음'}] (${new Date(note.createdAt).toLocaleDateString()})\n태그: ${note.tags.join(', ')}\n내용: ${note.content}`
-      ).join("\n\n");
-
-    } catch (e) {
-      console.error("Note Search Error:", e);
-      return "";
-    }
+    return results.map(note => 
+      `[기억/메모: ${note.title || '제목 없음'}] (${new Date(note.createdAt).toLocaleDateString()})\n태그: ${note.tags.join(', ')}\n내용: ${note.content}`
+    ).join("\n\n");
   }
 
   async processChatWithFile(message: string, sessionId: string, file: any) {
@@ -259,6 +252,7 @@ export class AiService {
     let ragContext = "";
     let sources: any[] = [];
     let isFileMode = false;
+    let searchFailed = false;
 
     if (directContext) {
         isFileMode = true;
@@ -300,7 +294,9 @@ export class AiService {
             }
         } catch (e) { 
             console.error(e);
-            ragContext = "RAG 검색 중 오류 발생"; 
+            searchFailed = true;
+            ragContext = "자료 검색에 실패했습니다. 자료가 없다고 답하지 마세요.";
+            logs.push({ level: 'ERROR', message: `RAG search failed: ${e.message}` });
         }
     }
 
@@ -385,8 +381,11 @@ export class AiService {
         new HumanMessage(message),
       ]);
 
-      let finalReply = result.content as string;
+      let finalReply = result.text;
       const toolCalls = result.tool_calls;
+
+      let toolFailed = false;
+      const toolMessages: string[] = [];
 
       if (toolCalls && toolCalls.length > 0) {
         for (const toolCall of toolCalls) {
@@ -401,23 +400,44 @@ export class AiService {
             const targetDate = args.date || this.getTodayStr();
             await this.todoService.create({ text: args.text, date: targetDate, done: false });
             const confirmation = `일정에 [${args.text}] 항목을 추가했습니다.`;
-            finalReply = finalReply ? `${finalReply}\n\n${confirmation}` : confirmation;
+            toolMessages.push(confirmation);
             logs.push({ level: 'SUCCESS', message: `Executed: add_todo (${args.text})` });
           } 
           else if (toolCall.name === 'complete_todo') {
-            await this.todoService.updateStatus(args.todoId, true);
-            const confirmation = `해당 일정을 완료 처리했습니다.`;
-            finalReply = finalReply ? `${finalReply}\n\n${confirmation}` : confirmation;
-            logs.push({ level: 'SUCCESS', message: `Executed: complete_todo (${args.todoId})` });
+            const updated = isValidObjectId(args.todoId)
+              ? await this.todoService.updateStatus(args.todoId, true)
+              : null;
+            if (updated) {
+              toolMessages.push(`[${updated.text}] 일정을 완료 처리했습니다.`);
+              logs.push({ level: 'SUCCESS', message: `Executed: complete_todo (${args.todoId})` });
+            } else {
+              toolFailed = true;
+              toolMessages.push('완료 처리할 일정을 찾지 못해 아무것도 변경하지 않았습니다.');
+              logs.push({ level: 'ERROR', message: `Failed: complete_todo (${args.todoId})` });
+            }
           }
           else if (toolCall.name === 'update_todo') {
-            await this.todoService.updateContent(args.todoId, args.text, args.date);
-            const confirmation = `요청하신 대로 일정을 수정했습니다.`;
-            finalReply = finalReply ? `${finalReply}\n\n${confirmation}` : confirmation;
-            logs.push({ level: 'SUCCESS', message: `Executed: update_todo (${args.todoId})` });
+            const updated = isValidObjectId(args.todoId)
+              ? await this.todoService.updateContent(args.todoId, args.text, args.date)
+              : null;
+            if (updated) {
+              toolMessages.push(`일정을 [${updated.date}] ${updated.text}(으)로 수정했습니다.`);
+              logs.push({ level: 'SUCCESS', message: `Executed: update_todo (${args.todoId})` });
+            } else {
+              toolFailed = true;
+              toolMessages.push('수정할 일정을 찾지 못해 아무것도 변경하지 않았습니다.');
+              logs.push({ level: 'ERROR', message: `Failed: update_todo (${args.todoId})` });
+            }
           }
         }
       }
+
+      // 모델은 도구 실행 전에 답을 쓰므로, 실패했다면 "완료했다"는 모델의 문장은 버린다.
+      if (toolFailed) finalReply = '';
+      if (searchFailed) {
+        toolMessages.push('(자료 검색 중 오류가 발생해 저장된 노트나 파일을 확인하지 못했습니다.)');
+      }
+      finalReply = [finalReply, ...toolMessages].filter(Boolean).join('\n\n');
 
       await this.chatLogModel.create({ sessionId, role: 'user', content: message });
       if (!finalReply) finalReply = "요청하신 작업을 처리했습니다.";
@@ -530,7 +550,7 @@ export class AiService {
       today_list: todayStrList,
     });
 
-    return result.content as string;
+    return result.text;
   }
 
   async getIssues(): Promise<any[]> {
